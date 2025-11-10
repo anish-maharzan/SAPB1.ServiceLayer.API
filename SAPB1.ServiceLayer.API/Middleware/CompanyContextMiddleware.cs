@@ -7,7 +7,7 @@ namespace SAPB1.ServiceLayer.API.Middleware
     {
         private readonly RequestDelegate _next;
         private readonly CompanyConfigurations _companyConfigurations;
-        private const string CompanyCodeHeader = "X-Company-Code";
+        private const string CompanyCodeQueryParam = "companyCode";
 
         public CompanyContextMiddleware(RequestDelegate next, CompanyConfigurations companyConfigurations)
         {
@@ -17,11 +17,11 @@ namespace SAPB1.ServiceLayer.API.Middleware
 
         public async Task InvokeAsync(HttpContext context)
         {
-            var companyCode = context.Request.Headers[CompanyCodeHeader].ToString();
+            var companyCode = context.Request.Query[CompanyCodeQueryParam].ToString();
 
             if (string.IsNullOrEmpty(companyCode))
             {
-                throw new BadRequestException($"The {CompanyCodeHeader} header is required");
+                throw new BadRequestException($"The {CompanyCodeQueryParam} query parameter is required");
             }
 
             if (!_companyConfigurations.Companies.ContainsKey(companyCode))
