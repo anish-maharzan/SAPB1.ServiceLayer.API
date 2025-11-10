@@ -1,0 +1,6 @@
+@SAPB1.ServiceLayer.API_HostAddress = http://localhost:5063
+
+GET {{SAPB1.ServiceLayer.API_HostAddress}}/weatherforecast/
+Accept: application/json
+
+###
