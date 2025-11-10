@@ -23,10 +23,13 @@ builder.Services.AddControllers()
 
 builder.Services.AddOpenApi();
 
-builder.Services.Configure<ServiceLayerConfig>(builder.Configuration.GetSection("ServiceLayer"));
+// Add HttpContextAccessor
+builder.Services.AddHttpContextAccessor();
+
+// Register CompanyConfigurations as singleton
+builder.Services.AddSingleton<CompanyConfigurations>();
 
 builder.Services.AddHttpClient<IServiceLayerClient, ServiceLayerClient>();
-
 builder.Services.AddScoped<IBusinessPartnerService, BusinessPartnerService>();
 
 var app = builder.Build();
@@ -36,7 +39,9 @@ if (app.Environment.IsDevelopment())
     app.MapOpenApi();
 }
 
-app.UseMiddleware<GlobalExceptionHandlingMiddleware>(); // GlobalExceptionHandlingMiddleware is now referenced correctly
+// Add company code middleware before exception handling
+app.UseMiddleware<CompanyContextMiddleware>();
+app.UseMiddleware<GlobalExceptionHandlingMiddleware>();
 
 app.UseHttpsRedirection();
 

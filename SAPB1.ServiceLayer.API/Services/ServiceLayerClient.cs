@@ -1,4 +1,3 @@
-using Microsoft.Extensions.Options;
 using SAPB1.ServiceLayer.API.Models;
 using System.Text.Json;
 
@@ -7,39 +6,62 @@ namespace SAPB1.ServiceLayer.API.Services
     public class ServiceLayerClient : IServiceLayerClient
     {
         private readonly HttpClient _httpClient;
-        private readonly ServiceLayerConfig _config;
-        private string? _sessionId;
-        private DateTime _sessionExpiration;
+        private readonly CompanyConfigurations _companyConfigs;
+        private readonly IHttpContextAccessor _httpContextAccessor;
+        private readonly Dictionary<string, (string SessionId, DateTime Expiration)> _sessions = new();
         private readonly SemaphoreSlim _sessionLock = new(1, 1);
         private bool _disposed;
 
-        public ServiceLayerClient(HttpClient httpClient, IOptions<ServiceLayerConfig> config)
+        public ServiceLayerClient(HttpClient httpClient, CompanyConfigurations companyConfigs, IHttpContextAccessor httpContextAccessor)
         {
-            _config = config.Value ?? throw new ArgumentNullException(nameof(config));
             _httpClient = httpClient ?? throw new ArgumentNullException(nameof(httpClient));
+            _companyConfigs = companyConfigs ?? throw new ArgumentNullException(nameof(companyConfigs));
+            _httpContextAccessor = httpContextAccessor ?? throw new ArgumentNullException(nameof(httpContextAccessor));
+        }
 
-            _httpClient.BaseAddress = new Uri(_config.ServiceLayerUrl);
-            _httpClient.DefaultRequestHeaders.Add("Accept", "application/json");
+        private ServiceLayerConfig GetCurrentConfig()
+        {
+            var companyCode = _httpContextAccessor.HttpContext?.Items["CompanyCode"]?.ToString();
+            if (string.IsNullOrEmpty(companyCode) || !_companyConfigs.Companies.TryGetValue(companyCode, out var config))
+            {
+                throw new InvalidOperationException("Company configuration not found");
+            }
+            return config;
         }
 
         private async Task EnsureSessionAsync()
         {
             ThrowIfDisposed();
 
-            if (!string.IsNullOrEmpty(_sessionId) && DateTime.UtcNow < _sessionExpiration)
+            var companyCode = _httpContextAccessor.HttpContext?.Items["CompanyCode"]?.ToString();
+            if (string.IsNullOrEmpty(companyCode))
+                throw new InvalidOperationException("Company code not found in context");
+
+            if (_sessions.TryGetValue(companyCode, out var session) && DateTime.UtcNow < session.Expiration)
+            {
+                _httpClient.DefaultRequestHeaders.Remove("B1SESSION");
+                _httpClient.DefaultRequestHeaders.Add("B1SESSION", session.SessionId);
                 return;
+            }
 
             await _sessionLock.WaitAsync();
             try
             {
-                if (!string.IsNullOrEmpty(_sessionId) && DateTime.UtcNow < _sessionExpiration)
+                if (_sessions.TryGetValue(companyCode, out session) && DateTime.UtcNow < session.Expiration)
+                {
+                    _httpClient.DefaultRequestHeaders.Remove("B1SESSION");
+                    _httpClient.DefaultRequestHeaders.Add("B1SESSION", session.SessionId);
                     return;
+                }
+
+                var config = GetCurrentConfig();
+                _httpClient.BaseAddress = new Uri(config.ServiceLayerUrl);
 
                 var loginData = new
                 {
-                    CompanyDB = _config.CompanyDB,
-                    UserName = _config.Username,
-                    Password = _config.Password
+                    CompanyDB = config.CompanyDB,
+                    UserName = config.Username,
+                    Password = config.Password
                 };
 
                 var response = await _httpClient.PostAsJsonAsync("Login", loginData);
@@ -48,11 +70,13 @@ namespace SAPB1.ServiceLayer.API.Services
                 var responseContent = await response.Content.ReadAsStringAsync();
                 var loginResponse = JsonSerializer.Deserialize<dynamic>(responseContent);
 
-                _sessionId = loginResponse?.SessionId;
-                _sessionExpiration = DateTime.UtcNow.AddMinutes((int)loginResponse?.SessionTimeout);
+                var sessionId = loginResponse?.SessionId?.ToString();
+                var expiration = DateTime.UtcNow.AddMinutes((int)loginResponse?.SessionTimeout);
+
+                _sessions[companyCode] = (sessionId, expiration);
 
                 _httpClient.DefaultRequestHeaders.Remove("B1SESSION");
-                _httpClient.DefaultRequestHeaders.Add("B1SESSION", _sessionId);
+                _httpClient.DefaultRequestHeaders.Add("B1SESSION", sessionId);
             }
             finally
             {
@@ -126,19 +150,25 @@ namespace SAPB1.ServiceLayer.API.Services
 
         public async Task LogoutAsync()
         {
-            if (string.IsNullOrEmpty(_sessionId))
+            var companyCode = _httpContextAccessor.HttpContext?.Items["CompanyCode"]?.ToString();
+            if (string.IsNullOrEmpty(companyCode) || !_sessions.TryGetValue(companyCode, out var session) || string.IsNullOrEmpty(session.SessionId))
                 return;
 
             try
             {
+                var config = GetCurrentConfig();
+                _httpClient.BaseAddress = new Uri(config.ServiceLayerUrl);
+
+                _httpClient.DefaultRequestHeaders.Remove("B1SESSION");
+                _httpClient.DefaultRequestHeaders.Add("B1SESSION", session.SessionId);
+
                 var response = await _httpClient.PostAsync("Logout", null);
                 response.EnsureSuccessStatusCode();
             }
             finally
             {
-                _sessionId = null;
-                _sessionExpiration = DateTime.MinValue;
-                _httpClient.DefaultRequestHeaders.Remove("Cookie");
+                _sessions.Remove(companyCode);
+                _httpClient.DefaultRequestHeaders.Remove("B1SESSION");
             }
         }
 
@@ -149,7 +179,14 @@ namespace SAPB1.ServiceLayer.API.Services
 
             try
             {
-                await LogoutAsync().ConfigureAwait(false);
+                foreach (var companyCode in _sessions.Keys.ToList())
+                {
+                    if (_httpContextAccessor.HttpContext != null)
+                    {
+                        _httpContextAccessor.HttpContext.Items["CompanyCode"] = companyCode;
+                    }
+                    await LogoutAsync().ConfigureAwait(false);
+                }
             }
             finally
             {
